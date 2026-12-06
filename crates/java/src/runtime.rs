@@ -67,7 +67,72 @@ impl JavaRuntime {
 
         let child = command.spawn()?;
 
+        #[cfg(windows)]
+        end_with_this_process(&child);
+
         lighty_core::trace_info!("Java process spawned successfully");
         Ok(child)
+    }
+}
+
+/// Puts the game in a Job Object that kills it when its last handle closes. The handle is never closed, so it
+/// lives exactly as long as this process: when the launcher exits, crashes or is killed, Windows closes it and the
+/// game (and whatever the game started) ends with it instead of running on unidentified.
+#[cfg(windows)]
+fn end_with_this_process(child: &Child) {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    let Some(process) = child.raw_handle() else {
+        return;
+    };
+    // SAFETY: plain Win32 calls on a job created here and on the handle of a child this process owns
+    unsafe {
+        let job = match CreateJobObjectW(None, windows::core::PCWSTR::null()) {
+            Ok(job) => job,
+            Err(e) => {
+                lighty_core::trace_warn!("Could not create the Job Object of the game: {}", e);
+                return;
+            }
+        };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let configured = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            std::ptr::from_ref(&info).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if let Err(e) = configured.and_then(|()| AssignProcessToJobObject(job, HANDLE(process))) {
+            lighty_core::trace_warn!("Could not tie the game to the launcher's lifetime: {}", e);
+            let _ = CloseHandle(job);
+        }
+        // On success the job handle is left open on purpose (see above)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::JavaRuntime;
+    use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn the_spawned_process_ends_with_the_launcher() {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::JobObjects::IsProcessInJob;
+
+        let program = std::env::var("COMSPEC").unwrap();
+        let mut child = JavaRuntime::new(program.into())
+            .execute_with_env(vec!["/c".into(), "ping".into(), "-n".into(), "3".into(), "127.0.0.1".into()], &std::env::temp_dir(), &HashMap::new())
+            .await
+            .unwrap();
+        let mut in_job = windows::core::BOOL(0);
+        // SAFETY: the handle belongs to the child spawned above, alive until it is waited for
+        unsafe { IsProcessInJob(HANDLE(child.raw_handle().unwrap()), None, &mut in_job).unwrap() };
+        assert!(in_job.as_bool());
+        child.kill().await.ok();
     }
 }
