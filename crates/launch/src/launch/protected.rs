@@ -7,6 +7,9 @@
 //! runtime only loads native libraries listed in its signed catalog, so the natives the game normally unpacks from
 //! the `*-natives-*` jars on the classpath must come from the runtime instead: those jars leave the classpath and
 //! LWJGL / JNA are pointed at the runtime's copies (`natives/lwjgl/<module>/<version>`, `natives/jna/<version>`).
+//! Launchers that unpack the natives beforehand (`-Djava.library.path=<instance>/natives`, no natives jars on the
+//! classpath) get the same: the LWJGL modules and versions come from the plain LWJGL jars, and java.library.path
+//! points at the runtime, since the unpacked copies are not in the catalog and EAC refuses to load them.
 
 use std::path::{Path, PathBuf};
 
@@ -23,6 +26,7 @@ pub struct ProtectedLaunch {
 }
 
 const LIBRARY_PATH: &str = "-Dorg.lwjgl.librarypath=";
+const JAVA_LIBRARY_PATH: &str = "-Djava.library.path=";
 
 /// Rewrites the argv of a protected launch: drops the natives jars from the classpath and adds the library paths of
 /// the runtime's copies. Errors when the runtime lacks the natives of a jar the game uses (an outdated runtime).
@@ -64,6 +68,21 @@ pub(crate) fn rewrite_arguments(arguments: Vec<String>, launch: &ProtectedLaunch
             continue;
         }
 
+        // A plain LWJGL jar (org/lwjgl/<module>/<version>/<module>-<version>.jar): its natives, when the runtime has
+        // them (not every module ships natives); the core module must have them
+        if is_lwjgl_jar(path) {
+            if let (Some(artifact), Some(version)) = (artifact.as_deref(), version.as_deref()) {
+                let dir = launch.natives_dir.join("lwjgl").join(artifact).join(version);
+                if dir.is_dir() {
+                    if !lwjgl_dirs.contains(&dir) {
+                        lwjgl_dirs.push(dir);
+                    }
+                } else if artifact == "lwjgl" {
+                    return Err(format!("the EAC runtime has no natives for lwjgl {version}"));
+                }
+            }
+        }
+
         if artifact.as_deref() == Some("jna") && file.starts_with("jna-") {
             if let Some(version) = version {
                 let dir = launch.natives_dir.join("jna").join(&version);
@@ -80,22 +99,83 @@ pub(crate) fn rewrite_arguments(arguments: Vec<String>, launch: &ProtectedLaunch
         .iter()
         .take(cp_index)
         .filter(|a| !a.starts_with(LIBRARY_PATH) && !a.starts_with("-Djna.boot.library.path=")
-            && !a.starts_with("-Djna.nounpack=") && !a.starts_with("-Djna.nosys="))
+            && !a.starts_with("-Djna.nounpack=") && !a.starts_with("-Djna.nosys=")
+            && !(a.starts_with(JAVA_LIBRARY_PATH) && !lwjgl_dirs.is_empty()))
         .cloned()
         .collect();
     if !lwjgl_dirs.is_empty() {
         let joined: Vec<String> = lwjgl_dirs.iter().map(|d| d.display().to_string()).collect();
-        out.push(format!("{LIBRARY_PATH}{}", joined.join(&separator.to_string())));
+        let joined = joined.join(&separator.to_string());
+        out.push(format!("{LIBRARY_PATH}{joined}"));
+        out.push(format!("{JAVA_LIBRARY_PATH}{joined}"));
     }
     if let Some(dir) = jna_dir {
         out.push(format!("-Djna.boot.library.path={}", dir.display()));
         out.push("-Djna.nounpack=true".to_string());
         out.push("-Djna.nosys=true".to_string());
     }
+    // The bootstrapper starts the game in the runtime's folder: the game's folder comes back through user.dir, and
+    // the log configuration (Minecraft's own uses logs/latest.log, relative) gets absolute paths into it
+    if let Some(game_dir) = arguments.iter().position(|a| a == "--gameDir").and_then(|i| arguments.get(i + 1)) {
+        if !out.iter().any(|a| a.starts_with("-Duser.dir=")) {
+            out.push(format!("-Duser.dir={game_dir}"));
+        }
+        let has_log_config = out.iter().any(|a| a.starts_with("-Dlog4j.configurationFile=") || a.starts_with("-Dlog4j2.configurationFile="));
+        if !has_log_config {
+            if let Some(config) = write_log_config(Path::new(game_dir)) {
+                out.push(format!("-Dlog4j.configurationFile={}", config.display()));
+            }
+        }
+    }
     out.push(arguments[cp_index].clone());
     out.push(kept.join(&separator.to_string()));
     out.extend(arguments.iter().skip(cp_index + 2).cloned());
     Ok(out)
+}
+
+/// A log4j2 configuration like Minecraft's (console + logs/latest.log, rolled on start) with absolute paths into
+/// `game_dir`. Kept in the temp dir, one per game folder, so it never lands among the instance's files.
+fn write_log_config(game_dir: &Path) -> Option<PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let logs = game_dir.join("logs").display().to_string().replace('\\', "/");
+    let escape = |s: &str| s.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+    let logs = escape(&logs);
+    let pattern = "[%d{HH:mm:ss}] [%t/%level]: %msg{nolookups}%n";
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<Configuration status="WARN">
+  <Appenders>
+    <Console name="SysOut" target="SYSTEM_OUT"><PatternLayout pattern="{pattern}"/></Console>
+    <RollingRandomAccessFile name="File" fileName="{logs}/latest.log" filePattern="{logs}/%d{{yyyy-MM-dd}}-%i.log.gz">
+      <PatternLayout pattern="{pattern}"/>
+      <Policies><TimeBasedTriggeringPolicy/><OnStartupTriggeringPolicy/></Policies>
+      <DefaultRolloverStrategy max="99"/>
+    </RollingRandomAccessFile>
+  </Appenders>
+  <Loggers>
+    <Root level="info"><AppenderRef ref="SysOut"/><AppenderRef ref="File"/></Root>
+  </Loggers>
+</Configuration>
+"#
+    );
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    game_dir.hash(&mut hasher);
+    let dir = std::env::temp_dir().join("lighty-protected-logs");
+    std::fs::create_dir_all(&dir).ok()?;
+    let file = dir.join(format!("{:016x}.xml", hasher.finish()));
+    std::fs::write(&file, xml).ok()?;
+    Some(file)
+}
+
+/// Whether `path` is a jar of the org.lwjgl group (`.../org/lwjgl/<module>/<version>/<file>.jar`).
+fn is_lwjgl_jar(path: &Path) -> bool {
+    let group: Vec<&str> = path
+        .ancestors()
+        .skip(3)
+        .take(2)
+        .filter_map(|p| p.file_name().and_then(|f| f.to_str()))
+        .collect();
+    group == ["lwjgl", "org"] && path.extension().is_some_and(|e| e == "jar")
 }
 
 /// `(artifact, version)` of a jar in a Maven layout: `.../<artifact>/<version>/<file>.jar`.
@@ -172,6 +252,41 @@ mod tests {
             "Main".to_string(),
         ];
         assert!(rewrite_arguments(missing, &launch).unwrap_err().contains("lwjgl-sdl 3.4.3"));
+
+        // Natives unpacked beforehand: no natives jars, java.library.path at the unpacked copies
+        let unpacked = vec![
+            "-Djava.library.path=/instance/natives".to_string(),
+            "-cp".to_string(),
+            [
+                lib("org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar"),
+                lib("org/lwjgl/lwjgl-glfw/3.3.3/lwjgl-glfw-3.3.3.jar"),
+                lib("org/lwjgl/lwjgl-opengl/3.3.3/lwjgl-opengl-3.3.3.jar"),
+            ]
+            .join(sep()),
+            "Main".to_string(),
+        ];
+        let out = rewrite_arguments(unpacked, &launch).unwrap();
+        let lib_path = out.iter().find(|a| a.starts_with(LIBRARY_PATH)).unwrap();
+        assert!(lib_path.contains(&natives.join("lwjgl").join("lwjgl").join("3.3.3").display().to_string()));
+        assert!(lib_path.contains(&natives.join("lwjgl").join("lwjgl-glfw").join("3.3.3").display().to_string()));
+        assert!(!out.iter().any(|a| a == "-Djava.library.path=/instance/natives"));
+        assert!(out.iter().any(|a| a.starts_with(JAVA_LIBRARY_PATH) && a.contains("lwjgl-glfw")));
+        // The game's folder comes back as user.dir, with an absolute log configuration
+        let with_dir = vec![
+            "-cp".to_string(),
+            lib("org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar"),
+            "Main".to_string(),
+            "--gameDir".to_string(),
+            tmp.join("game").display().to_string(),
+        ];
+        let out = rewrite_arguments(with_dir, &launch).unwrap();
+        assert!(out.contains(&format!("-Duser.dir={}", tmp.join("game").display())));
+        let config = out.iter().find_map(|a| a.strip_prefix("-Dlog4j.configurationFile=")).unwrap();
+        let xml = std::fs::read_to_string(config).unwrap();
+        assert!(xml.contains(&format!("{}/latest.log", tmp.join("game").join("logs").display().to_string().replace('\\', "/"))));
+        // ...and an LWJGL version the runtime lacks still fails
+        let unknown = vec!["-cp".to_string(), lib("org/lwjgl/lwjgl/9.9.9/lwjgl-9.9.9.jar"), "Main".to_string()];
+        assert!(rewrite_arguments(unknown, &launch).unwrap_err().contains("lwjgl 9.9.9"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
