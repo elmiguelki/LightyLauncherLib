@@ -116,6 +116,7 @@ pub(crate) async fn execute_launch<T>(
     arg_removals: &std::collections::HashSet<String>,
     raw_args: &[String],
     env: &HashMap<String, String>,
+    protected_launch: Option<&crate::launch::ProtectedLaunch>,
     #[cfg(feature = "events")] event_bus: Option<&EventBus>,
 ) -> InstallerResult<()>
 where
@@ -135,15 +136,25 @@ where
 
     let version_data = extract_version(&metadata)?;
 
-    // 2. Make sure Java is installed
-    let java_path = ensure_java_installed(
-        version,
-        version_data,
-        &java_distribution,
-        #[cfg(feature = "events")]
-        event_bus,
-    )
-    .await?;
+    // 2. Make sure Java is installed (a protected launch brings its own, the only one its bootstrapper runs)
+    let java_path = match protected_launch {
+        Some(launch) => {
+            if !validate_java_binary(&launch.java_binary).await {
+                return Err(InstallerError::ProtectedLaunch(format!(
+                    "the protected Java runtime at {} does not run", launch.java_binary.display()
+                )));
+            }
+            launch.java_binary.clone()
+        }
+        None => ensure_java_installed(
+            version,
+            version_data,
+            &java_distribution,
+            #[cfg(feature = "events")]
+            event_bus,
+        )
+        .await?,
+    };
 
     // Reconcile arg_overrides[KEY_GAME_DIRECTORY] back onto the
     // builder so install + args read the same value via
@@ -251,10 +262,26 @@ where
         jvm_removals,
         raw_args,
         env,
+        protected_launch,
         #[cfg(feature = "events")]
         event_bus,
     )
     .await
+}
+
+/// The Java major version the game needs (from its version metadata), to pick a protected runtime before
+/// [`crate::launch::LaunchBuilder::with_protected_launch`].
+pub async fn required_java_major<T>(version: &mut T) -> InstallerResult<u8>
+where
+    T: VersionInfo<LoaderType = Loader> + LoaderExtensions,
+{
+    let metadata = prepare_metadata(
+        version,
+        #[cfg(feature = "events")]
+        None,
+    )
+    .await?;
+    Ok(extract_version(&metadata)?.java_version.major_version)
 }
 
 /// Fetches the loader's full metadata document.
@@ -446,6 +473,7 @@ async fn execute_game<T>(
     jvm_removals: &HashSet<String>,
     raw_args: &[String],
     env: &HashMap<String, String>,
+    protected_launch: Option<&crate::launch::ProtectedLaunch>,
     #[cfg(feature = "events")] event_bus: Option<&EventBus>,
 ) -> InstallerResult<()>
 where
@@ -476,6 +504,16 @@ where
             lighty_core::trace_warn!("[Launch] Failed to create runtime_dir {:?}: {}", runtime_dir, e);
         }
     }
+
+    // A protected launch starts the game through its bootstrapper, with the natives of its runtime
+    let (arguments, java_path) = match protected_launch {
+        Some(launch) => {
+            let rewritten = super::protected::rewrite_arguments(arguments, launch)
+                .map_err(InstallerError::ProtectedLaunch)?;
+            (rewritten, launch.launcher.clone())
+        }
+        None => (arguments, java_path),
+    };
 
     // Wrap the Java binary path in a runtime helper
     let java_runtime = JavaRuntime::new(java_path);

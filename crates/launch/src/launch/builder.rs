@@ -25,6 +25,7 @@ pub struct LaunchBuilder<'a, T> {
     pub(crate) arg_removals: HashSet<String>,
     pub(crate) raw_args: Vec<String>,
     pub(crate) env: HashMap<String, String>,
+    pub(crate) protected_launch: Option<crate::launch::ProtectedLaunch>,
     #[cfg(feature = "events")]
     pub(crate) event_bus: Option<&'a EventBus>,
 }
@@ -53,6 +54,7 @@ where
             arg_removals: HashSet::new(),
             raw_args: Vec::new(),
             env: HashMap::new(),
+            protected_launch: None,
             #[cfg(feature = "events")]
             event_bus: None,
         }
@@ -91,6 +93,14 @@ where
     /// environment, and the value never shows up in the command line.
     pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.env.insert(key.into(), value.into());
+        self
+    }
+
+    /// Launch through an anti-cheat bootstrapper: `launch.java_binary` replaces the Java runtime for everything,
+    /// `launch.launcher` starts the game process with the same arguments, and the natives come from the runtime
+    /// (see [`crate::launch::ProtectedLaunch`]).
+    pub fn with_protected_launch(mut self, launch: crate::launch::ProtectedLaunch) -> Self {
+        self.protected_launch = Some(launch);
         self
     }
 
@@ -189,6 +199,7 @@ where
             &self.arg_removals,
             &self.raw_args,
             &self.env,
+            self.protected_launch.as_ref(),
             #[cfg(feature = "events")]
             self.event_bus,
         )

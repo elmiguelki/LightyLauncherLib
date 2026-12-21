@@ -47,6 +47,9 @@ pub enum InstallerError {
     #[error("Download failed: {0}")]
     DownloadFailed(String),
 
+    #[error("Protected launch: {0}")]
+    ProtectedLaunch(String),
+
     #[error("Download concurrency semaphore closed")]
     ConcurrencyClosed,
 
