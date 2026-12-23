@@ -39,6 +39,11 @@ pub enum LaunchEvent {
         current: usize,
         total: usize,
     },
+    /// The programs of the Forge / NeoForge installer that prepare the game, one after another
+    RunningInstallerSteps {
+        current: usize,
+        total: usize,
+    },
     /// Installation completed
     InstallCompleted {
         version: String,

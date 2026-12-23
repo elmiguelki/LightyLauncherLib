@@ -12,7 +12,7 @@ use lighty_core::QueryError;
 use lighty_loaders::utils::forge_installer::ForgeInstallProfile;
 use lighty_loaders::utils::maven::fetch_maven_sha1;
 
-use super::processor::run_processors;
+use super::processor::{run_processors, ProcessorJava};
 #[cfg(feature = "forge")]
 use super::processor::extract_maven_bundle_to_libraries;
 
@@ -41,7 +41,8 @@ fn processors_marker_path<V: VersionInfo>(version: &V, dot_dir: &str) -> PathBuf
 pub(crate) async fn run_forge_install_processors<V: VersionInfo>(
     version: &V,
     install_profile: &ForgeInstallProfile,
-    java_path: PathBuf,
+    java: ProcessorJava<'_>,
+    progress: impl Fn(usize, usize),
 ) -> Result<()> {
     use lighty_loaders::forge::forge::{
         build_installer_url, installer_cache_path, FORGE_EXTRACT_SUBDIR, FORGE_MAVEN,
@@ -91,7 +92,8 @@ pub(crate) async fn run_forge_install_processors<V: VersionInfo>(
         installer_path,
         FORGE_MAVEN,
         FORGE_EXTRACT_SUBDIR,
-        java_path,
+        java,
+        progress,
     )
     .await?;
 
@@ -117,7 +119,8 @@ pub(crate) async fn run_forge_install_processors<V: VersionInfo>(
 pub(crate) async fn run_neoforge_install_processors<V: VersionInfo>(
     version: &V,
     install_profile: &ForgeInstallProfile,
-    java_path: PathBuf,
+    java: ProcessorJava<'_>,
+    progress: impl Fn(usize, usize),
 ) -> Result<()> {
     use lighty_loaders::neoforge::neoforge::{
         build_installer_url, installer_cache_path, NEOFORGE_EXTRACT_SUBDIR, NEOFORGE_MAVEN,
@@ -155,7 +158,8 @@ pub(crate) async fn run_neoforge_install_processors<V: VersionInfo>(
         installer_path,
         NEOFORGE_MAVEN,
         NEOFORGE_EXTRACT_SUBDIR,
-        java_path,
+        java,
+        progress,
     )
     .await?;
 

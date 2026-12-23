@@ -15,10 +15,20 @@ use lighty_loaders::types::VersionInfo;
 use lighty_core::QueryError;
 use lighty_loaders::utils::forge_installer::{ForgeInstallProfile, Processor};
 
+use crate::launch::{GameHost, JavaProgram};
+
 type Result<T> = std::result::Result<T, QueryError>;
 
+/// Who runs the processors.
+#[derive(Clone, Copy)]
+pub(crate) enum ProcessorJava<'a> {
+    Binary(&'a Path),
+    /// Where the launcher cannot run a Java of its own
+    Host(&'a dyn GameHost),
+}
+
 /// Execution context shared by every install-processor invocation.
-pub(crate) struct ProcessorContext {
+pub(crate) struct ProcessorContext<'a> {
     pub game_dir: PathBuf,
     pub libraries_dir: PathBuf,
     pub minecraft_version: String,
@@ -27,10 +37,10 @@ pub(crate) struct ProcessorContext {
     pub side: String,
     pub maven_base_url: String,
     pub extract_subdir: String,
-    pub java_path: PathBuf,
+    pub java: ProcessorJava<'a>,
 }
 
-impl ProcessorContext {
+impl<'a> ProcessorContext<'a> {
     /// Builds a fresh processor context from an instance and its installer.
     pub fn new<V: VersionInfo>(
         version: &V,
@@ -38,7 +48,7 @@ impl ProcessorContext {
         metadata: &ForgeInstallProfile,
         maven_base_url: impl Into<String>,
         extract_subdir: impl Into<String>,
-        java_path: PathBuf,
+        java: ProcessorJava<'a>,
     ) -> Self {
         let side = "client".to_string();
         let game_dir = version.resources_dir();
@@ -79,7 +89,7 @@ impl ProcessorContext {
             side,
             maven_base_url: maven_base_url.into(),
             extract_subdir: extract_subdir.into(),
-            java_path,
+            java,
         }
     }
 
@@ -313,7 +323,8 @@ pub(crate) async fn run_processors<V: VersionInfo>(
     installer_path: PathBuf,
     maven_base_url: impl Into<String>,
     extract_subdir: impl Into<String>,
-    java_path: PathBuf,
+    java: ProcessorJava<'_>,
+    progress: impl Fn(usize, usize),
 ) -> Result<()> {
     let context = ProcessorContext::new(
         version,
@@ -321,7 +332,7 @@ pub(crate) async fn run_processors<V: VersionInfo>(
         metadata,
         maven_base_url,
         extract_subdir,
-        java_path,
+        java,
     );
 
     lighty_core::trace_info!("Starting processor execution");
@@ -353,13 +364,14 @@ pub(crate) async fn run_processors<V: VersionInfo>(
         "Filtered processors for client side"
     );
 
-    for (_idx, processor) in processors.iter().enumerate() {
+    for (idx, processor) in processors.iter().enumerate() {
         lighty_core::trace_info!(
-            processor_num = _idx + 1,
+            processor_num = idx + 1,
             total = processors.len(),
             jar = %processor.jar,
             "Executing processor"
         );
+        progress(idx + 1, processors.len());
         execute_processor(&context, processor).await?;
     }
 
@@ -368,7 +380,7 @@ pub(crate) async fn run_processors<V: VersionInfo>(
 }
 
 /// Runs a single processor.
-async fn execute_processor(context: &ProcessorContext, processor: &Processor) -> Result<()> {
+async fn execute_processor(context: &ProcessorContext<'_>, processor: &Processor) -> Result<()> {
     if should_skip_processor(context, processor)? {
         lighty_core::trace_info!("Processor outputs already exist, skipping");
         return Ok(());
@@ -423,18 +435,33 @@ async fn execute_processor(context: &ProcessorContext, processor: &Processor) ->
 
     let main_class = extract_main_class(&jar_path)?;
 
-    let classpath_strings: Vec<String> = classpath_paths
-        .iter()
-        .map(|p| p.to_string_lossy().to_string())
-        .collect();
-    let classpath = classpath_strings.join(if cfg!(windows) { ";" } else { ":" });
-
     lighty_core::trace_debug!(
         main_class = %main_class,
         classpath_count = classpath_paths.len(),
         args_count = processed_args.len(),
         "Processor configuration prepared"
     );
+
+    let java_path = match context.java {
+        ProcessorJava::Binary(java_path) => java_path,
+        ProcessorJava::Host(host) => {
+            return host
+                .run_java(JavaProgram {
+                    classpath: classpath_paths,
+                    main_class,
+                    arguments: processed_args,
+                    working_dir: context.game_dir.clone(),
+                })
+                .await
+                .map_err(|e| QueryError::Conversion { message: format!("Processor failed: {e}") });
+        }
+    };
+
+    let classpath_strings: Vec<String> = classpath_paths
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    let classpath = classpath_strings.join(if cfg!(windows) { ";" } else { ":" });
 
     // Build std::process::Command so we can apply Windows-specific creation flags
     #[cfg(windows)]
@@ -443,7 +470,7 @@ async fn execute_processor(context: &ProcessorContext, processor: &Processor) ->
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-        let mut c = StdCommand::new(&context.java_path);
+        let mut c = StdCommand::new(java_path);
         c.arg("-cp");
         c.arg(&classpath);
         c.arg(&main_class);
@@ -456,7 +483,7 @@ async fn execute_processor(context: &ProcessorContext, processor: &Processor) ->
     #[cfg(not(windows))]
     let mut std_cmd = {
         use std::process::Command as StdCommand;
-        let mut c = StdCommand::new(&context.java_path);
+        let mut c = StdCommand::new(java_path);
         c.arg("-cp");
         c.arg(&classpath);
         c.arg(&main_class);
@@ -491,7 +518,7 @@ async fn execute_processor(context: &ProcessorContext, processor: &Processor) ->
 /// Downloads a processor JAR from its Maven coordinates and returns the
 /// local path to the cached file.
 async fn download_processor_jar(
-    context: &ProcessorContext,
+    context: &ProcessorContext<'_>,
     maven_coords: &str,
 ) -> Result<PathBuf> {
     let file_path = context.resolve_maven_path(maven_coords)?;
@@ -523,7 +550,7 @@ async fn download_processor_jar(
 
 /// Extracts an entry from the installer JAR and returns the path to the
 /// extracted file under the launcher's libraries layout.
-async fn extract_and_resolve(context: &ProcessorContext, internal_path: &str) -> Result<String> {
+async fn extract_and_resolve(context: &ProcessorContext<'_>, internal_path: &str) -> Result<String> {
     let file_name = internal_path
         .split('/')
         .last()
@@ -551,7 +578,7 @@ async fn extract_and_resolve(context: &ProcessorContext, internal_path: &str) ->
 
 /// Returns `true` when every declared output already exists with the
 /// expected hash, meaning the processor can be skipped.
-fn should_skip_processor(context: &ProcessorContext, processor: &Processor) -> Result<bool> {
+fn should_skip_processor(context: &ProcessorContext<'_>, processor: &Processor) -> Result<bool> {
     if processor.outputs.is_empty() {
         return Ok(false);
     }

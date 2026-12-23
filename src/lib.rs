@@ -83,7 +83,7 @@ pub mod launch {
     //! Game launching and installation.
 
     pub use lighty_launch::{
-        launch::{GameHost, HostedGame, Launch, LaunchBuilder, PreparedGame, ProtectedLaunch, required_java_major},
+        launch::{GameHost, HostedGame, JavaProgram, Launch, LaunchBuilder, PreparedGame, ProtectedLaunch, required_java_major},
         installer::{
             Installer,
             config::{DownloaderConfig, init_downloader_config},

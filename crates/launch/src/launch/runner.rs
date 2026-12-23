@@ -28,6 +28,8 @@ use crate::installer::ressources::libraries::{collect_library_tasks, download_li
 
 use super::builder::LaunchBuilder;
 
+#[cfg(any(feature = "forge", feature = "neoforge"))]
+use crate::installer::processors::processor::ProcessorJava;
 #[cfg(feature = "forge")]
 use crate::installer::processors::forge_install::run_forge_install_processors;
 #[cfg(feature = "neoforge")]
@@ -140,10 +142,6 @@ where
     let adapted;
     let version_data = match game_host {
         Some(host) => {
-            // Their installers are Java programs, and only the host can run Java
-            if matches!(version.loader(), Loader::Forge | Loader::NeoForge) {
-                return Err(InstallerError::GameHost("Forge and NeoForge cannot be installed here".into()));
-            }
             let mut changed = version_data.clone();
             host.adapt(&mut changed).map_err(InstallerError::GameHost)?;
             adapted = changed;
@@ -224,6 +222,18 @@ where
     // below have to be built from the resolved coordinates, not from it.
     #[cfg(any(feature = "forge", feature = "neoforge"))]
     let resolved = version.resolved_instance().await?;
+    #[cfg(any(feature = "forge", feature = "neoforge"))]
+    let processor_java = match game_host {
+        Some(host) => ProcessorJava::Host(host),
+        None => ProcessorJava::Binary(&java_path),
+    };
+    #[cfg(any(feature = "forge", feature = "neoforge"))]
+    let processor_progress = |_current: usize, _total: usize| {
+        #[cfg(feature = "events")]
+        if let Some(bus) = event_bus {
+            bus.emit(lighty_event::Event::Launch(lighty_event::LaunchEvent::RunningInstallerSteps { current: _current, total: _total }));
+        }
+    };
 
     #[cfg(feature = "neoforge")]
     if matches!(resolved.loader(), Loader::NeoForge) {
@@ -236,7 +246,7 @@ where
             event_bus,
         )
         .await?;
-        run_neoforge_install_processors(&resolved, install_profile.as_ref(), java_path.clone())
+        run_neoforge_install_processors(&resolved, install_profile.as_ref(), processor_java, processor_progress)
             .await?;
     }
 
@@ -256,7 +266,7 @@ where
                     event_bus,
                 )
                 .await?;
-                run_forge_install_processors(&resolved, install_profile, java_path.clone()).await?;
+                run_forge_install_processors(&resolved, install_profile, processor_java, processor_progress).await?;
             }
             ForgeRawData::Legacy(profile) => {
                 // No processors in the legacy era; the universal JAR

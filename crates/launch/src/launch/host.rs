@@ -32,10 +32,22 @@ pub struct HostedGame {
     pub exited: Pin<Box<dyn Future<Output = Option<i32>> + Send>>,
 }
 
+/// A Java program that has to run while a game is installed: a step of the installer of Forge or NeoForge.
+#[derive(Debug, Clone)]
+pub struct JavaProgram {
+    pub classpath: Vec<PathBuf>,
+    pub main_class: String,
+    pub arguments: Vec<String>,
+    pub working_dir: PathBuf,
+}
+
 /// Starts games in place of the child process of [`crate::launch::LaunchBuilder::run`].
 pub trait GameHost: Send + Sync {
     /// Changes what is installed for this version, e.g. the libraries that have native code.
     fn adapt(&self, version: &mut Version) -> Result<(), String>;
+
+    /// Runs a program until it ends. The error holds what it wrote, when it did not end well.
+    fn run_java(&self, program: JavaProgram) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>;
 
     fn start(&self, game: PreparedGame) -> Pin<Box<dyn Future<Output = Result<HostedGame, String>> + Send + '_>>;
 }
