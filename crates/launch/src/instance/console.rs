@@ -63,8 +63,40 @@ pub(crate) async fn handle_console_streams(
         }
     }
 
-    let exit = child.wait().await;
+    let exit = child.wait().await.map(|status| status.code());
+    announce_exit(
+        pid,
+        instance_name,
+        exit,
+        #[cfg(feature = "events")]
+        event_bus,
+    )
+    .await;
+}
 
+/// The same end for a game started by a [`crate::launch::GameHost`], whose output the host keeps.
+pub(crate) async fn handle_hosted_game(
+    instance_name: String,
+    game: crate::launch::HostedGame,
+    #[cfg(feature = "events")] event_bus: Option<EventBus>,
+) {
+    let exit = Ok(game.exited.await);
+    announce_exit(
+        game.pid,
+        instance_name,
+        exit,
+        #[cfg(feature = "events")]
+        event_bus,
+    )
+    .await;
+}
+
+async fn announce_exit(
+    pid: u32,
+    instance_name: String,
+    exit: std::io::Result<Option<i32>>,
+    #[cfg(feature = "events")] event_bus: Option<EventBus>,
+) {
     // Unregister before announcing the exit: a watcher gating on
     // `is_alive` must not still see the PID alive once `InstanceExited`
     // is out, or it could emit `InstanceWindowAppeared` after the fact.
@@ -72,13 +104,13 @@ pub(crate) async fn handle_console_streams(
     INSTANCE_MANAGER.unregister_instance(pid).await;
 
     match exit {
-        Ok(status) => {
+        Ok(exit_code) => {
             #[cfg(feature = "events")]
             if let Some(ref bus) = event_bus {
                 bus.emit(Event::InstanceExited(InstanceExitedEvent {
                     pid,
                     instance_name: instance_name.clone(),
-                    exit_code: status.code(),
+                    exit_code,
                     timestamp: SystemTime::now(),
                 }));
             }
@@ -86,7 +118,7 @@ pub(crate) async fn handle_console_streams(
             lighty_core::trace_info!(
                 pid = pid,
                 instance = %instance_name,
-                exit_code = ?status.code(),
+                exit_code = ?exit_code,
                 "Instance exited"
             );
         }

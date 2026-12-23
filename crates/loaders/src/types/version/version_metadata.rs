@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use lighty_core::system::{Architecture, OperatingSystem, ARCHITECTURE, OS};
 use serde::{Deserialize, Serialize};
 
 
@@ -29,6 +30,26 @@ pub struct Version {
     pub client: Option<Client>,
     pub assets_index: Option<AssetIndex>,
     pub assets: Option<AssetsFile>,
+}
+
+impl Version {
+    /// Whether the game must run with an x64 Java under Rosetta 2 on Apple silicon: a JVM only loads libraries of its
+    /// own architecture, and up to 1.18.2 Mojang ships no arm64 natives for macOS.
+    pub fn needs_x64_java(&self) -> bool {
+        OS == OperatingSystem::OSX && ARCHITECTURE == Architecture::AARCH64 && !self.has_arm64_natives()
+    }
+
+    fn has_arm64_natives(&self) -> bool {
+        self.natives.iter().flatten().any(|native| {
+            native.name.ends_with("-arm64") || native.path.as_deref().is_some_and(|path| path.ends_with("-arm64.jar"))
+        })
+    }
+
+    /// Whether the game draws with LWJGL 3 (Minecraft 1.13 onwards). On macOS it needs the main thread
+    /// (`-XstartOnFirstThread`), while LWJGL 2 needs AWT to have it.
+    pub fn uses_lwjgl3(&self) -> bool {
+        self.libraries.iter().any(|library| library.name.starts_with("org.lwjgl:"))
+    }
 }
 
 /// Game main class name (e.g. `net.minecraft.client.main.Main`).

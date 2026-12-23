@@ -11,6 +11,7 @@ pub mod keyring;
 
 pub mod offline;
 pub mod azuriom;
+pub mod loopback;
 pub mod microsoft;
 
 pub use auth::{

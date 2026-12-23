@@ -26,6 +26,7 @@ pub struct LaunchBuilder<'a, T> {
     pub(crate) raw_args: Vec<String>,
     pub(crate) env: HashMap<String, String>,
     pub(crate) protected_launch: Option<crate::launch::ProtectedLaunch>,
+    pub(crate) game_host: Option<std::sync::Arc<dyn crate::launch::GameHost>>,
     #[cfg(feature = "events")]
     pub(crate) event_bus: Option<&'a EventBus>,
 }
@@ -55,6 +56,7 @@ where
             raw_args: Vec::new(),
             env: HashMap::new(),
             protected_launch: None,
+            game_host: None,
             #[cfg(feature = "events")]
             event_bus: None,
         }
@@ -101,6 +103,12 @@ where
     /// (see [`crate::launch::ProtectedLaunch`]).
     pub fn with_protected_launch(mut self, launch: crate::launch::ProtectedLaunch) -> Self {
         self.protected_launch = Some(launch);
+        self
+    }
+
+    /// Install the game as usual, but let `host` start it with a Java of its own (see [`crate::launch::GameHost`]).
+    pub fn with_game_host(mut self, host: std::sync::Arc<dyn crate::launch::GameHost>) -> Self {
+        self.game_host = Some(host);
         self
     }
 
@@ -200,6 +208,7 @@ where
             &self.raw_args,
             &self.env,
             self.protected_launch.as_ref(),
+            self.game_host.as_deref(),
             #[cfg(feature = "events")]
             self.event_bus,
         )

@@ -5,22 +5,20 @@
 
 use crate::errors::{DistributionError, DistributionResult};
 use crate::distribution::api_models::ZuluPackage;
-use lighty_core::system::{ARCHITECTURE, OS};
+use lighty_core::system::{Architecture, OperatingSystem, OS};
 use lighty_core::hosts::HTTP_CLIENT;
 
 /// Builds Zulu download URL via the Azul API.
-pub async fn build_zulu_url(version: &u8) -> DistributionResult<String> {
-    use lighty_core::system::{Architecture, OperatingSystem};
-
+pub async fn build_zulu_url(version: &u8, arch: Architecture) -> DistributionResult<String> {
     let os_name = OS.get_zulu_name()?;
     let ext = OS.get_zulu_ext()?;
 
     // Java 8 on macOS ARM64: pre-1.19 Minecraft only ships x86_64 natives, so use
     // x64 Java to run everything under Rosetta 2.
-    let arch_name = if *version == 8 && OS == OperatingSystem::OSX && ARCHITECTURE == Architecture::AARCH64 {
+    let arch_name = if *version == 8 && OS == OperatingSystem::OSX && arch == Architecture::AARCH64 {
         "x64"
     } else {
-        ARCHITECTURE.get_zulu_arch()?
+        arch.get_zulu_arch()?
     };
 
     let api_url = format!(

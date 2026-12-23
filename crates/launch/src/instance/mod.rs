@@ -4,7 +4,7 @@ pub mod utilities;
 pub mod errors;
 
 pub(crate) use manager::INSTANCE_MANAGER;
-pub(crate) use console::handle_console_streams;
+pub(crate) use console::{handle_console_streams, handle_hosted_game};
 
 pub use utilities::InstanceControl;
 pub use errors::{InstanceError, InstanceResult};

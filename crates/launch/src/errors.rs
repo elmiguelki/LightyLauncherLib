@@ -50,6 +50,9 @@ pub enum InstallerError {
     #[error("Protected launch: {0}")]
     ProtectedLaunch(String),
 
+    #[error("Game host: {0}")]
+    GameHost(String),
+
     #[error("Download concurrency semaphore closed")]
     ConcurrencyClosed,
 
@@ -67,6 +70,10 @@ pub enum InstallerError {
 
     #[error("Unable to get process ID from child process")]
     NoPid,
+
+    /// Up to Minecraft 1.18.2 Mojang only has x64 natives for macOS, so Apple silicon needs Rosetta 2.
+    #[error("This Minecraft version needs Rosetta 2 on Apple silicon. Install it with: softwareupdate --install-rosetta")]
+    RosettaMissing,
 
     /// A native library is held open by another process, usually a game
     /// from a previous launch that is still running.

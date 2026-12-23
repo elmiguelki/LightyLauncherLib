@@ -7,7 +7,8 @@ use std::path::Path;
 
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
-use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE};
+use reqwest::StatusCode;
 
 use crate::errors::{DownloadError, DownloadResult};
 use crate::hosts::{HTTP_CLIENT, RAW_HTTP_CLIENT, build_fallback_urls};
@@ -169,4 +170,97 @@ async fn download_streaming_once(
         .send()
         .await?
         .error_for_status()?)
+}
+
+/// An in-memory download that keeps what it already received when the connection drops, so that the next
+/// [`Self::advance`] asks the server only for the rest.
+pub struct ResumableDownload {
+    url: String,
+    bytes: Vec<u8>,
+    total: u64,
+    /// `ETag` and `Last-Modified` of the file the bytes belong to.
+    validators: Validators,
+}
+
+type Validators = (Option<String>, Option<String>);
+
+impl ResumableDownload {
+    pub fn new(url: impl Into<String>) -> Self {
+        Self { url: url.into(), bytes: Vec::new(), total: 0, validators: (None, None) }
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Bytes received so far.
+    pub fn received(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    /// Downloads until the end of the file or the first error, which leaves the received bytes in place.
+    /// Starts over when the server ignores the range or the file is no longer the same one.
+    pub async fn advance<F>(&mut self, on_progress: F) -> DownloadResult<()>
+    where
+        F: Fn(u64, u64),
+    {
+        // The offsets are those of the bytes on the wire: the client must not decompress them.
+        let mut request = RAW_HTTP_CLIENT.get(self.url.trim()).header(ACCEPT_ENCODING, "identity");
+        if !self.bytes.is_empty() {
+            request = request.header(RANGE, format!("bytes={}-", self.bytes.len()));
+        }
+
+        let response = request.send().await?;
+        if response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+            self.restart();
+        }
+        let mut response = response.error_for_status()?;
+
+        if response.status() == StatusCode::PARTIAL_CONTENT {
+            let range = response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_content_range);
+            if range != Some((self.received(), self.total)) || validators(&response) != self.validators {
+                self.restart();
+                return Err(DownloadError::Io(std::io::Error::other(
+                    "The file changed on the server while it was being downloaded",
+                )));
+            }
+        } else {
+            self.restart();
+            self.total = response.content_length().unwrap_or(0);
+            self.validators = validators(&response);
+        }
+
+        on_progress(self.received(), self.total);
+        while let Some(chunk) = response.chunk().await? {
+            self.bytes.extend_from_slice(&chunk);
+            on_progress(self.received(), self.total);
+        }
+        Ok(())
+    }
+
+    fn restart(&mut self) {
+        self.bytes.clear();
+        self.total = 0;
+        self.validators = (None, None);
+    }
+}
+
+fn validators(response: &reqwest::Response) -> Validators {
+    let header = |name| response.headers().get(name).and_then(|value| value.to_str().ok()).map(str::to_string);
+    (header(ETAG.as_str()), header(LAST_MODIFIED.as_str()))
+}
+
+/// Start and total size of a `Content-Range: bytes <start>-<end>/<total>`.
+fn parse_content_range(value: &str) -> Option<(u64, u64)> {
+    let (range, total) = value.trim().strip_prefix("bytes ")?.split_once('/')?;
+    let (start, _) = range.split_once('-')?;
+    Some((start.trim().parse().ok()?, total.trim().parse().ok()?))
 }

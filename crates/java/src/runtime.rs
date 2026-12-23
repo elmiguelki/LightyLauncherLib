@@ -47,6 +47,9 @@ impl JavaRuntime {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        #[cfg(unix)]
+        remove_dyld_variables(command.as_std_mut());
+
         // On Linux, keep the game on X11 (XWayland under Wayland) whenever an X server is
         // reachable: a native Wayland window is invisible to X11-based tools such as window
         // detection or screen capture. Removing WAYLAND_DISPLAY is not enough, because libwayland
@@ -73,6 +76,25 @@ impl JavaRuntime {
         lighty_core::trace_info!("Java process spawned successfully");
         Ok(child)
     }
+}
+
+/// Takes every `DYLD_*` variable out of the environment of `command` on macOS: Java is signed to accept them, so
+/// `DYLD_INSERT_LIBRARIES` would load any library into the game before its first line runs.
+#[cfg(unix)]
+pub fn remove_dyld_variables(command: &mut std::process::Command) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let inherited = std::env::vars_os().map(|(key, _)| key);
+    let added: Vec<_> = command.get_envs().map(|(key, _)| key.to_os_string()).collect();
+    for key in inherited.chain(added).filter(|key| is_dyld_variable(key)) {
+        command.env_remove(key);
+    }
+}
+
+#[cfg(any(unix, test))]
+fn is_dyld_variable(key: &std::ffi::OsStr) -> bool {
+    key.to_string_lossy().starts_with("DYLD_")
 }
 
 /// Puts the game in a Job Object that kills it when its last handle closes. The handle is never closed, so it
@@ -134,5 +156,20 @@ mod tests {
         unsafe { IsProcessInJob(HANDLE(child.raw_handle().unwrap()), None, &mut in_job).unwrap() };
         assert!(in_job.as_bool());
         child.kill().await.ok();
+    }
+}
+
+#[cfg(test)]
+mod environment_tests {
+    use super::is_dyld_variable;
+
+    #[test]
+    fn dyld_variables_are_told_apart() {
+        for key in ["DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH"] {
+            assert!(is_dyld_variable(key.as_ref()), "{key}");
+        }
+        for key in ["PATH", "NEOLOADER_CLASS_KEY", "LD_PRELOAD", "MY_DYLD_X"] {
+            assert!(!is_dyld_variable(key.as_ref()), "{key}");
+        }
     }
 }

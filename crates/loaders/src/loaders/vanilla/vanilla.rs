@@ -1,11 +1,12 @@
 use async_trait::async_trait;
+use std::collections::HashMap;
 use once_cell::sync::Lazy;
 use lighty_core::{mkdir, verify_file_sha1};
-use lighty_core::system::{ARCHITECTURE, OS};
+use lighty_core::system::{ARCHITECTURE, OperatingSystem, OS};
 use lighty_core::QueryError;
 use crate::utils::manifest::ManifestRepository;
 use crate::utils::query::Query;
-use super::vanilla_metadata::{PistonMetaManifest, VanillaAssetFile,VanillaMetaData,Rule};
+use super::vanilla_metadata::{Library as RawLibrary, PistonMetaManifest, VanillaAssetFile,VanillaMetaData,Rule};
 use crate::types::version_metadata::
 {VersionMetaData,JavaVersion, Library, MainClass,Native,Client,AssetIndex,Asset, Arguments,
  Version, AssetsFile
@@ -110,9 +111,23 @@ impl Query for VanillaQuery {
 }
 
 fn extract_libraries(full_data: &VanillaMetaData) -> Vec<Library> {
+    // Until 1.18.2 Mojang lists two LWJGL versions, one of them only for macOS. Both jars on the classpath
+    // would run the classes of one with the natives of the other.
+    let macos_rules = (OS == OperatingSystem::OSX).then_some("osx");
+    libraries_for(full_data, macos_rules)
+}
+
+/// The classpath libraries, without the ones whose `rules` exclude `rules_os`, when given.
+fn libraries_for(full_data: &VanillaMetaData, rules_os: Option<&str>) -> Vec<Library> {
+    let allowed = |lib: &RawLibrary| match (rules_os, &lib.rules) {
+        (Some(os), Some(rules)) => should_apply_rules(rules, os),
+        _ => true,
+    };
+
     full_data.libraries
         .iter()
         .filter(|lib| !lib.name.contains(":natives-") && lib.downloads.classifiers.is_none())
+        .filter(|lib| allowed(lib))
         .filter_map(|lib| {
             lib.downloads.artifact.as_ref().map(|a| Library {
                 name: lib.name.clone(),
@@ -141,51 +156,64 @@ fn extract_natives(full_data: &VanillaMetaData) -> Result<Vec<Native>> {
             message: format!("Unable to determine architecture bits (32 or 64). Detected architecture: {:?}", std::env::consts::ARCH)
         })?;
 
-    // Natives selection strategy:
-    //
-    // - In MC 1.19+ Mojang renamed the macOS classifier from "osx" to "macos"
-    //   (LWJGL 3.3+), so we try both spellings when running on macOS.
-    // - Pre-1.19 Minecraft only ships x64 macOS natives; on Apple Silicon
-    //   we try the native arm64 classifier first and silently fall back to
-    //   the x64 set, which the JVM can run under Rosetta 2.
-    let os_names: Vec<&str> = if os_name == "osx" {
-        vec!["osx", "macos"]
-    } else {
-        vec![os_name]
-    };
+    Ok(natives_for(full_data, os_name, arch_suffix, arch_bits))
+}
 
-    let arch_suffixes: Vec<&str> = if arch_suffix == "-arm64" && os_name == "osx" {
-        vec!["-arm64", ""]
-    } else {
-        vec![arch_suffix]
-    };
+/// Native classifiers (`natives-{os}{arch}`) usable on `os_name`/`arch_suffix`, best first.
+///
+/// - In MC 1.19+ Mojang renamed the macOS classifier from "osx" to "macos" (LWJGL 3.3+), so both spellings
+///   are tried on macOS. `natives-macos-patch` is the x64 build of lwjgl-freetype 3.3.3 (1.20.5 to 1.21.x).
+/// - Pre-1.19 Minecraft only ships x64 macOS natives; on Apple Silicon they are the fallback, and the game
+///   then runs with an x64 Java under Rosetta 2 (see `Version::needs_x64_java`).
+fn native_classifiers(os_name: &str, arch_suffix: &str) -> Vec<String> {
+    if os_name != "osx" {
+        return vec![format!(":natives-{os_name}{arch_suffix}")];
+    }
+    let mut classifiers = Vec::new();
+    if arch_suffix == "-arm64" {
+        classifiers.extend([":natives-osx-arm64".to_string(), ":natives-macos-arm64".to_string()]);
+    }
+    classifiers.extend([
+        ":natives-osx".to_string(),
+        ":natives-macos".to_string(),
+        ":natives-macos-patch".to_string(),
+    ]);
+    classifiers
+}
 
-    let natives = full_data.libraries
+fn natives_for(full_data: &VanillaMetaData, os_name: &str, arch_suffix: &str, arch_bits: &str) -> Vec<Native> {
+    let classifiers = native_classifiers(os_name, arch_suffix);
+    // `(module, rank of its classifier)` of a `group:artifact:version:natives-...` library this OS can use
+    let ranked = |lib: &RawLibrary| -> Option<(String, usize)> {
+        let rank = classifiers.iter().position(|c| lib.name.ends_with(c.as_str()))?;
+        if lib.rules.as_ref().is_some_and(|rules| !should_apply_rules(rules, os_name)) {
+            return None;
+        }
+        Some((lib.name.splitn(3, ':').take(2).collect::<Vec<_>>().join(":"), rank))
+    };
+    // Every variant of a module is unpacked into the same folder under the same file names, so only its best one stays
+    let mut best: HashMap<String, usize> = HashMap::new();
+    for (module, rank) in full_data.libraries.iter().filter_map(&ranked) {
+        best.entry(module).and_modify(|b| *b = rank.min(*b)).or_insert(rank);
+    }
+
+    let legacy_os_names: &[&str] = if os_name == "osx" { &["osx", "macos"] } else { &[os_name] };
+
+    full_data.libraries
         .iter()
         .filter_map(|lib| {
             // New format: `:natives-{os}{arch}` classifier.
-            if lib.name.contains(":natives-") {
-                for os in &os_names {
-                    for arch in &arch_suffixes {
-                        let exact_pattern = format!(":natives-{}{}", os, arch);
-
-                        if lib.name.ends_with(&exact_pattern) {
-                            if let Some(rules) = &lib.rules {
-                                if !should_apply_rules(rules, os_name) {
-                                    return None;
-                                }
-                            }
-
-                            return lib.downloads.artifact.as_ref().map(|a| Native {
-                                name: lib.name.clone(),
-                                url: Some(a.url.clone()),
-                                path: Some(a.path.clone()),
-                                sha1: Some(a.sha1.clone()),
-                                size: Some(a.size),
-                            });
-                        }
-                    }
+            if let Some((module, rank)) = ranked(lib) {
+                if best.get(&module) != Some(&rank) {
+                    return None;
                 }
+                return lib.downloads.artifact.as_ref().map(|a| Native {
+                    name: lib.name.clone(),
+                    url: Some(a.url.clone()),
+                    path: Some(a.path.clone()),
+                    sha1: Some(a.sha1.clone()),
+                    size: Some(a.size),
+                });
             }
 
             // Legacy format: classifiers map.
@@ -197,7 +225,7 @@ fn extract_natives(full_data: &VanillaMetaData) -> Result<Vec<Native>> {
                         }
                     }
 
-                    for os in &os_names {
+                    for os in legacy_os_names {
                         if let Some(classifier_pattern) = natives_map.get(*os) {
                             let classifier_name = classifier_pattern.replace("${arch}", arch_bits);
 
@@ -217,9 +245,7 @@ fn extract_natives(full_data: &VanillaMetaData) -> Result<Vec<Native>> {
 
             None
         })
-        .collect();
-
-    Ok(natives)
+        .collect()
 }
 
 /// Returns whether the library's `rules` allow using it on the current OS.
@@ -414,4 +440,122 @@ async fn fetch_json_with_fallback<T: DeserializeOwned>(url: &str) -> Result<T> {
     Err(QueryError::Conversion {
         message: last_error.unwrap_or_else(|| format!("Failed to fetch JSON from {}", url)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `libraries` of Mojang's manifests, cut down to what these tests look at.
+    fn manifest(libraries: serde_json::Value) -> VanillaMetaData {
+        serde_json::from_value(serde_json::json!({
+            "id": "test", "mainClass": "Main", "type": "release", "releaseTime": "", "time": "",
+            "assetIndex": { "id": "1", "sha1": "", "size": 0, "url": "" }, "assets": "1",
+            "downloads": {}, "libraries": libraries
+        }))
+        .unwrap()
+    }
+
+    fn artifact(path: &str) -> serde_json::Value {
+        serde_json::json!({ "path": path, "sha1": "", "size": 1, "url": format!("https://example.test/{path}") })
+    }
+
+    fn modern(name: &str, os: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "downloads": { "artifact": artifact(&format!("{}.jar", name.replace(':', "/"))) },
+            "rules": [{ "action": "allow", "os": { "name": os } }]
+        })
+    }
+
+    /// 1.21.1
+    fn modern_manifest() -> VanillaMetaData {
+        manifest(serde_json::json!([
+            modern("org.lwjgl:lwjgl-freetype:3.3.3:natives-macos-arm64", "osx"),
+            modern("org.lwjgl:lwjgl-freetype:3.3.3:natives-macos-patch", "osx"),
+            modern("org.lwjgl:lwjgl:3.3.3:natives-macos", "osx"),
+            modern("org.lwjgl:lwjgl:3.3.3:natives-macos-arm64", "osx"),
+            modern("org.lwjgl:lwjgl:3.3.3:natives-windows", "windows"),
+            modern("org.lwjgl:lwjgl:3.3.3:natives-windows-arm64", "windows"),
+            modern("org.lwjgl:lwjgl:3.3.3:natives-windows-x86", "windows"),
+            modern("org.lwjgl:lwjgl:3.3.3:natives-linux", "linux"),
+        ]))
+    }
+
+    /// 1.18.2: LWJGL 3.2.1 for macOS, 3.2.2 for the rest
+    fn legacy_manifest() -> VanillaMetaData {
+        let natives = |version: &str, rules: serde_json::Value| {
+            serde_json::json!({
+                "name": format!("org.lwjgl:lwjgl:{version}"),
+                "downloads": {
+                    "artifact": artifact("lwjgl.jar"),
+                    "classifiers": {
+                        "natives-macos": artifact(&format!("lwjgl-{version}-natives-macos.jar")),
+                        "natives-windows": artifact(&format!("lwjgl-{version}-natives-windows.jar"))
+                    }
+                },
+                "natives": { "osx": "natives-macos", "windows": "natives-windows" },
+                "rules": rules
+            })
+        };
+        let plain = |version: &str, rules: serde_json::Value| {
+            serde_json::json!({
+                "name": format!("org.lwjgl:lwjgl:{version}"),
+                "downloads": { "artifact": artifact(&format!("lwjgl-{version}.jar")) },
+                "rules": rules
+            })
+        };
+        let only_mac = serde_json::json!([{ "action": "allow", "os": { "name": "osx" } }]);
+        let not_mac = serde_json::json!([{ "action": "allow" }, { "action": "disallow", "os": { "name": "osx" } }]);
+        manifest(serde_json::json!([
+            plain("3.2.1", only_mac.clone()),
+            plain("3.2.2", not_mac.clone()),
+            natives("3.2.1", only_mac),
+            natives("3.2.2", not_mac),
+        ]))
+    }
+
+    fn names(natives: Vec<Native>) -> Vec<String> {
+        natives.into_iter().map(|n| n.path.unwrap().rsplit('/').next().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn apple_silicon_gets_one_architecture_per_module() {
+        assert_eq!(names(natives_for(&modern_manifest(), "osx", "-arm64", "64")), ["natives-macos-arm64.jar", "natives-macos-arm64.jar"]);
+    }
+
+    #[test]
+    fn intel_macs_get_the_patched_freetype_too() {
+        assert_eq!(names(natives_for(&modern_manifest(), "osx", "", "64")), ["natives-macos-patch.jar", "natives-macos.jar"]);
+    }
+
+    #[test]
+    fn a_module_without_arm64_natives_keeps_its_x64_ones() {
+        let data = manifest(serde_json::json!([
+            modern("org.lwjgl:lwjgl:3.3.3:natives-macos-arm64", "osx"),
+            modern("org.lwjgl:lwjgl:3.3.3:natives-macos", "osx"),
+            modern("com.example:tool:1:natives-macos", "osx"),
+        ]));
+        assert_eq!(names(natives_for(&data, "osx", "-arm64", "64")), ["natives-macos-arm64.jar", "natives-macos.jar"]);
+    }
+
+    #[test]
+    fn windows_and_linux_natives_are_only_their_own() {
+        assert_eq!(names(natives_for(&modern_manifest(), "windows", "", "64")), ["natives-windows.jar"]);
+        assert_eq!(names(natives_for(&modern_manifest(), "windows", "-arm64", "64")), ["natives-windows-arm64.jar"]);
+        assert_eq!(names(natives_for(&modern_manifest(), "linux", "", "64")), ["natives-linux.jar"]);
+        assert_eq!(names(natives_for(&legacy_manifest(), "windows", "", "64")), ["lwjgl-3.2.2-natives-windows.jar"]);
+    }
+
+    #[test]
+    fn versions_before_1_19_fall_back_to_x64_natives_on_apple_silicon() {
+        assert_eq!(names(natives_for(&legacy_manifest(), "osx", "-arm64", "64")), ["lwjgl-3.2.1-natives-macos.jar"]);
+    }
+
+    #[test]
+    fn library_rules_keep_one_lwjgl_on_macos_and_are_not_read_elsewhere() {
+        let versions = |rules_os| -> Vec<String> { libraries_for(&legacy_manifest(), rules_os).into_iter().map(|l| l.name).collect() };
+        assert_eq!(versions(Some("osx")), ["org.lwjgl:lwjgl:3.2.1"]);
+        assert_eq!(versions(None), ["org.lwjgl:lwjgl:3.2.1", "org.lwjgl:lwjgl:3.2.2"]);
+    }
 }

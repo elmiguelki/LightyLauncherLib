@@ -1740,6 +1740,7 @@ dependencies = [
  "tokio-tar",
  "tokio-util",
  "tracing",
+ "webpki-root-certs",
  "zip",
 ]
 

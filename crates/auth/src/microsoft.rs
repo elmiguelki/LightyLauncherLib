@@ -20,6 +20,7 @@
 //! Shares steps 4–7 above.
 
 use crate::auth::route_token;
+use crate::loopback::LoopbackReceiver;
 use crate::{Authenticator, AuthError, AuthProvider, AuthResult, UserProfile};
 use base64::Engine;
 use lighty_core::hosts::HTTP_CLIENT as CLIENT;
@@ -31,8 +32,7 @@ use std::sync::{
     Arc,
 };
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::io::AsyncWriteExt;
 use tokio::time::sleep;
 
 #[cfg(feature = "events")]
@@ -176,7 +176,7 @@ impl MicrosoftAuth {
 
             sleep(self.poll_interval).await;
 
-            let response = CLIENT
+            let sent = CLIENT
                 .post(&format!("{}/token", MS_AUTH_URL))
                 .form(&[
                     ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
@@ -184,7 +184,9 @@ impl MicrosoftAuth {
                     ("device_code", device_code),
                 ])
                 .send()
-                .await?;
+                .await;
+            // The code is still good: a cut in the network only delays the answer
+            let Ok(response) = sent else { continue };
 
             if response.status().is_success() {
                 let token: MicrosoftTokenResponse = response.json().await?;
@@ -464,7 +466,7 @@ impl MicrosoftAuth {
         // Bind the IPv4 loopback explicitly. The redirect URI advertises
         // `localhost` (required by Microsoft), which browsers resolve to
         // 127.0.0.1 (falling back quickly to IPv4 if they try ::1 first).
-        let listener = TcpListener::bind(("127.0.0.1", port))
+        let mut receiver = LoopbackReceiver::bind(("127.0.0.1", port))
             .await
             .map_err(|e| {
                 AuthError::Custom(format!(
@@ -474,7 +476,7 @@ impl MicrosoftAuth {
             })?;
 
         let start = std::time::Instant::now();
-        let (mut socket, _) = loop {
+        let (mut socket, request) = loop {
             if start.elapsed() > timeout {
                 return Err(AuthError::Timeout);
             }
@@ -483,7 +485,7 @@ impl MicrosoftAuth {
                     return Err(AuthError::Cancelled);
                 }
             }
-            match tokio::time::timeout(Duration::from_millis(300), listener.accept()).await {
+            match tokio::time::timeout(Duration::from_millis(300), receiver.next()).await {
                 Ok(Ok(tuple)) => break tuple,
                 Ok(Err(e)) => {
                     return Err(AuthError::Custom(format!(
@@ -495,9 +497,6 @@ impl MicrosoftAuth {
             }
         };
 
-        let mut buffer = vec![0u8; 8192];
-        let n = socket.read(&mut buffer).await?;
-        let request = String::from_utf8_lossy(&buffer[..n]);
         let first_line = request.lines().next().unwrap_or_default();
         let request_target = first_line.split_whitespace().nth(1).unwrap_or("/");
 

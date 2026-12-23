@@ -5,13 +5,13 @@
 
 use crate::errors::{DistributionError, DistributionResult};
 use crate::distribution::api_models::FoojayResponse;
-use lighty_core::system::{ARCHITECTURE, OS};
+use lighty_core::system::{Architecture, OS};
 use lighty_core::hosts::HTTP_CLIENT;
 
 /// Builds BellSoft Liberica download URL via the Foojay API.
-pub async fn build_liberica_url(version: &u8) -> DistributionResult<String> {
+pub async fn build_liberica_url(version: &u8, arch: Architecture) -> DistributionResult<String> {
     let os_name = OS.get_zulu_name()?;
-    let arch = ARCHITECTURE.get_simple_name()?;
+    let arch = arch.get_simple_name()?;
     let ext = OS.get_archive_type()?;
 
     let api_url = format!(

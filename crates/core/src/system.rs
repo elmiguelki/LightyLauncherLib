@@ -9,7 +9,7 @@ pub const OS: OperatingSystem = if cfg!(target_os = "windows") {
     OperatingSystem::WINDOWS
 } else if cfg!(target_os = "macos") {
     OperatingSystem::OSX
-} else if cfg!(target_os = "linux") {
+} else if cfg!(any(target_os = "linux", target_os = "android")) {
     OperatingSystem::LINUX
 } else {
     OperatingSystem::UNKNOWN
@@ -42,7 +42,7 @@ pub enum OperatingSystem {
 }
 
 /// Supported CPU architectures.
-#[derive(Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Architecture {
     #[serde(rename = "x86")]
     X86,

@@ -462,6 +462,7 @@ async fn execute_processor(context: &ProcessorContext, processor: &Processor) ->
         c.arg(&main_class);
         c.args(&processed_args);
         c.current_dir(&context.game_dir);
+        lighty_java::runtime::remove_dyld_variables(&mut c);
         c
     };
 

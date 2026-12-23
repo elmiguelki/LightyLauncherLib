@@ -135,10 +135,8 @@ impl<T: VersionInfo> Arguments for T {
             add_to_ignore_list(&mut jvm_args, client_jar);
         }
 
-        // macOS: -XstartOnFirstThread is MANDATORY for LWJGL/OpenGL
-        #[cfg(target_os = "macos")]
-        if !jvm_args.iter().any(|arg| arg == "-XstartOnFirstThread") {
-            jvm_args.insert(0, "-XstartOnFirstThread".to_string());
+        if cfg!(target_os = "macos") {
+            set_first_thread_flag(&mut jvm_args, builder.uses_lwjgl3());
         }
 
         // LWJGL needs java.library.path to find natives.
@@ -311,6 +309,17 @@ fn build_classpath<T: VersionInfo>(version: &T, libraries: &[lighty_loaders::typ
         );
 
         classpath_entries.join(separator)
+}
+
+/// GLFW and SDL (Minecraft 1.13 onwards) only work on the main thread of a macOS process, which
+/// `-XstartOnFirstThread` gives them. LWJGL 2 draws through AWT, which hangs when the game takes that thread.
+fn set_first_thread_flag(jvm_args: &mut Vec<String>, uses_lwjgl3: bool) {
+    const FLAG: &str = "-XstartOnFirstThread";
+
+    jvm_args.retain(|arg| arg != FLAG);
+    if uses_lwjgl3 {
+        jvm_args.insert(0, FLAG.to_string());
+    }
 }
 
 /// Default JVM arguments used for legacy versions that don't ship one.
@@ -544,7 +553,17 @@ fn get_path_separator() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::add_to_ignore_list;
+    use super::{add_to_ignore_list, set_first_thread_flag};
+
+    #[test]
+    fn only_lwjgl_3_starts_on_the_first_thread() {
+        let mut args = vec!["-Xmx4G".to_string()];
+        set_first_thread_flag(&mut args, true);
+        set_first_thread_flag(&mut args, true);
+        assert_eq!(args, ["-XstartOnFirstThread", "-Xmx4G"]);
+        set_first_thread_flag(&mut args, false);
+        assert_eq!(args, ["-Xmx4G"]);
+    }
 
     #[test]
     fn ignore_list_gets_shared_client_jar() {

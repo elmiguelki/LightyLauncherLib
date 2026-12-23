@@ -5,9 +5,22 @@ use once_cell::sync::Lazy;
 use reqwest::{Client, Url};
 use thiserror::Error;
 
+/// The certificate check of Android needs Java code that its app has to register: there the client brings the root
+/// certificates of Mozilla instead.
+fn client_builder() -> reqwest::ClientBuilder {
+    let builder = Client::builder();
+    #[cfg(target_os = "android")]
+    let builder = builder.tls_certs_only(
+        webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .filter_map(|certificate| reqwest::Certificate::from_der(certificate).ok()),
+    );
+    builder
+}
+
 /// Shared HTTP client tuned for parallel asset/library downloads.
 pub static HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
-    Client::builder()
+    client_builder()
         .user_agent("MiguelkiNetworkLauncher/0.5.15 (LightyLauncherLib; BMCLAPI)")
         .pool_max_idle_per_host(100)
         .pool_idle_timeout(Some(Duration::from_secs(90)))
@@ -42,7 +55,7 @@ pub static HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
     /// a last resort so we can still save the raw bytes when the server returns
     /// an already-plain response or a mislabeled body.
     pub static RAW_HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
-        Client::builder()
+        client_builder()
         .user_agent("MiguelkiNetworkLauncher/0.5.15 (LightyLauncherLib; BMCLAPI)")
         .pool_max_idle_per_host(100)
         .pool_idle_timeout(Some(Duration::from_secs(90)))

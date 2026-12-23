@@ -4,12 +4,12 @@
 //! Oracle GraalVM distribution provider. JDK-only, Java 17+.
 
 use crate::errors::{DistributionError, DistributionResult};
-use lighty_core::system::{ARCHITECTURE, OS};
+use lighty_core::system::{Architecture, OS};
 
 /// Builds GraalVM download URL. Supports Java 17+ only.
-pub fn build_graalvm_url(version: &u8) -> DistributionResult<String> {
+pub fn build_graalvm_url(version: &u8, arch: Architecture) -> DistributionResult<String> {
     let os_name = OS.get_graal_name()?;
-    let arch = ARCHITECTURE.get_simple_name()?;
+    let arch = arch.get_simple_name()?;
     let archive_type = OS.get_archive_type()?;
 
     let url = if *version > 17 {

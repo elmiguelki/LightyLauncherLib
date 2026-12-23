@@ -62,3 +62,6 @@ hex.workspace = true
 [features]
 events = ["lighty-event"]
 tracing = ["dep:tracing"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+webpki-root-certs = "1"

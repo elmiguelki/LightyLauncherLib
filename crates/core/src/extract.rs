@@ -141,6 +141,9 @@ where
         }));
     }
 
+    // Made last, so that nothing is ever written through one of them
+    #[cfg(target_os = "macos")]
+    let mut symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut entries = ar.entries()?;
     #[cfg(feature = "events")]
     let mut files_extracted = 0usize;
@@ -160,6 +163,14 @@ where
         }
 
         let entry_type = entry.header().entry_type();
+        // A macOS bundle (the Java runtimes) is signed with its links: without them the signature is broken
+        #[cfg(target_os = "macos")]
+        if entry_type.is_symlink() {
+            if let Some(target) = entry.link_name()? {
+                symlinks.push((dest, target.into_owned()));
+            }
+            continue;
+        }
         if entry_type.is_symlink() || entry_type.is_hard_link() {
             continue;
         }
@@ -190,6 +201,13 @@ where
         }
     }
 
+    #[cfg(target_os = "macos")]
+    for (link, target) in &symlinks {
+        if !make_symlink(link, target, &out_dir)? {
+            crate::trace_warn!("Skipped the link {} -> {}: it leaves the folder", link.display(), target.display());
+        }
+    }
+
     #[cfg(feature = "events")]
     if let Some(bus) = event_bus {
         bus.emit(Event::Core(CoreEvent::ExtractionCompleted {
@@ -199,6 +217,39 @@ where
     }
 
     Ok(())
+}
+
+/// Creates the symlink `link` -> `target` when both stay inside `base` (canonical), and says whether it did.
+///
+/// The folder of the link must be a real one, not reached through another link, and `target` may only climb with
+/// leading `..`: then where it leads can be told from the paths alone.
+#[cfg(unix)]
+fn make_symlink(link: &Path, target: &Path, base: &Path) -> std::io::Result<bool> {
+    let Some(folder) = link.parent() else { return Ok(false) };
+    std::fs::create_dir_all(folder)?;
+    if folder.canonicalize()? != normalize(folder) || !link_target_stays_inside(folder, target, base) {
+        return Ok(false);
+    }
+    match std::fs::remove_file(link) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    std::os::unix::fs::symlink(target, link)?;
+    Ok(true)
+}
+
+#[cfg(any(unix, test))]
+fn link_target_stays_inside(folder: &Path, target: &Path, base: &Path) -> bool {
+    let mut names_started = false;
+    for component in target.components() {
+        match component {
+            Component::Normal(_) => names_started = true,
+            Component::CurDir => {}
+            Component::ParentDir if !names_started => {}
+            _ => return false,
+        }
+    }
+    target.components().next().is_some() && is_path_within_base(&folder.join(target), base)
 }
 
 /// Returns a relative path without reserved names, redundant separators, ".", or "..".
@@ -231,4 +282,35 @@ fn normalize(path: &Path) -> PathBuf {
             }
             normalized
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_only_lead_inside_the_folder() {
+        let base = Path::new("/out");
+        let folder = Path::new("/out/jre/Contents/MacOS");
+        let inside = |target: &str| link_target_stays_inside(folder, Path::new(target), base);
+        assert!(inside("../Home/lib/libjli.dylib"));
+        assert!(inside("libjli.dylib"));
+        assert!(!inside("../../../../etc/passwd"));
+        assert!(!inside("/etc/passwd"));
+        assert!(!inside("sub/../../x"), "`..` after a name could go through another link");
+        assert!(!inside(""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_reached_through_another_link_is_refused() {
+        let base = std::env::temp_dir().join(format!("lighty-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("a/b")).unwrap();
+        let base = base.canonicalize().unwrap();
+        assert!(make_symlink(&base.join("short"), Path::new("a/b"), &base).unwrap());
+        assert!(!make_symlink(&base.join("short/x"), Path::new("../y"), &base).unwrap());
+        assert!(std::fs::symlink_metadata(base.join("a/b/x")).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 }

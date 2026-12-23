@@ -6,7 +6,8 @@ use lighty_auth::UserProfile;
 use lighty_core::time_it;
 #[cfg(feature = "events")]
 use lighty_event::EventBus;
-use lighty_java::jre_downloader::{find_java_binary, jre_download};
+use lighty_core::system::{Architecture, ARCHITECTURE};
+use lighty_java::jre_downloader::{build_runtime_path, find_java_binary, jre_download};
 use lighty_java::runtime::JavaRuntime;
 use lighty_java::JavaDistribution;
 use lighty_loaders::types::version_metadata::{Version, VersionMetaData};
@@ -117,6 +118,7 @@ pub(crate) async fn execute_launch<T>(
     raw_args: &[String],
     env: &HashMap<String, String>,
     protected_launch: Option<&crate::launch::ProtectedLaunch>,
+    game_host: Option<&dyn crate::launch::GameHost>,
     #[cfg(feature = "events")] event_bus: Option<&EventBus>,
 ) -> InstallerResult<()>
 where
@@ -135,6 +137,20 @@ where
     .await?;
 
     let version_data = extract_version(&metadata)?;
+    let adapted;
+    let version_data = match game_host {
+        Some(host) => {
+            // Their installers are Java programs, and only the host can run Java
+            if matches!(version.loader(), Loader::Forge | Loader::NeoForge) {
+                return Err(InstallerError::GameHost("Forge and NeoForge cannot be installed here".into()));
+            }
+            let mut changed = version_data.clone();
+            host.adapt(&mut changed).map_err(InstallerError::GameHost)?;
+            adapted = changed;
+            &adapted
+        }
+        None => version_data,
+    };
 
     // 2. Make sure Java is installed (a protected launch brings its own, the only one its bootstrapper runs)
     let java_path = match protected_launch {
@@ -146,6 +162,7 @@ where
             }
             launch.java_binary.clone()
         }
+        None if game_host.is_some() => PathBuf::new(),
         None => ensure_java_installed(
             version,
             version_data,
@@ -263,6 +280,7 @@ where
         raw_args,
         env,
         protected_launch,
+        game_host,
         #[cfg(feature = "events")]
         event_bus,
     )
@@ -343,9 +361,16 @@ where
     T: VersionInfo,
 {
     let java_version = version.java_version.major_version;
+    let java_arch = if version.needs_x64_java() { Architecture::X64 } else { ARCHITECTURE };
+    if java_arch != ARCHITECTURE {
+        lighty_core::trace_info!("[Java] This version has no arm64 natives: using an x64 Java {} under Rosetta 2", java_version);
+        if !rosetta_is_installed().await {
+            return Err(InstallerError::RosettaMissing);
+        }
+    }
 
     // Look for an existing Java install before downloading
-    match find_java_binary(builder.java_dirs(), java_distribution, &java_version).await {
+    match find_java_binary(builder.java_dirs(), java_distribution, &java_version, java_arch).await {
         Ok(path) => {
             lighty_core::trace_info!(
                 "[Java] Java {} already installed at: {:?}",
@@ -370,7 +395,7 @@ where
             }
 
             lighty_core::trace_warn!("[Java] Existing Java at {:?} failed validation; removing and re-downloading", path);
-            let runtime_dir = builder.java_dirs().join(format!("{}_{}", java_distribution.get_name(), java_version));
+            let runtime_dir = build_runtime_path(builder.java_dirs(), java_distribution, &java_version, java_arch);
             if let Err(e) = tokio::fs::remove_dir_all(&runtime_dir).await {
                 lighty_core::trace_error!("[Java] Failed to remove invalid runtime dir {:?}: {}", runtime_dir, e);
             }
@@ -398,6 +423,7 @@ where
         builder.java_dirs(),
         java_distribution,
         &java_version,
+        java_arch,
         |current, total| {
             lighty_core::trace_debug!("[Java] Download progress: {}/{}", current, total);
         },
@@ -409,6 +435,7 @@ where
         builder.java_dirs(),
         java_distribution,
         &java_version,
+        java_arch,
         |current, total| {
             lighty_core::trace_debug!("[Java] Download progress: {}/{}", current, total);
         },
@@ -418,10 +445,20 @@ where
     Ok(path)
 }
 
+/// Whether this Mac runs x64 programs. Without Rosetta 2 they fail to start with "Bad CPU type in executable".
+async fn rosetta_is_installed() -> bool {
+    Command::new("/usr/bin/arch")
+        .args(["-x86_64", "/usr/bin/true"])
+        .output()
+        .await
+        .is_ok_and(|output| output.status.success())
+}
+
 /// Validates a Java binary by running `<bin> -version` with a short timeout.
 async fn validate_java_binary(path: &std::path::Path) -> bool {
-    // Short timeout to avoid blocking the launcher
-    const TIMEOUT_MS: u64 = 3000;
+    // Short timeout to avoid blocking the launcher. macOS checks the signature of a program (and Rosetta translates
+    // it) the first time it runs, which can take longer.
+    const TIMEOUT_MS: u64 = if cfg!(target_os = "macos") { 20_000 } else { 3000 };
 
     // Try to execute the binary with `-version` and consider it valid when the
     // process exits successfully and emits some output (stdout or stderr).
@@ -443,6 +480,7 @@ async fn validate_java_binary(path: &std::path::Path) -> bool {
         use std::process::Command as StdCommand;
         let mut c = StdCommand::new(path);
         c.arg("-version");
+        lighty_java::runtime::remove_dyld_variables(&mut c);
         c
     };
 
@@ -474,13 +512,14 @@ async fn execute_game<T>(
     raw_args: &[String],
     env: &HashMap<String, String>,
     protected_launch: Option<&crate::launch::ProtectedLaunch>,
+    game_host: Option<&dyn crate::launch::GameHost>,
     #[cfg(feature = "events")] event_bus: Option<&EventBus>,
 ) -> InstallerResult<()>
 where
     T: VersionInfo + Arguments,
 {
     use crate::instance::manager::GameInstance;
-    use crate::instance::{handle_console_streams, INSTANCE_MANAGER};
+    use crate::instance::{handle_console_streams, handle_hosted_game, INSTANCE_MANAGER};
 
     let username = profile.username.as_str();
 
@@ -515,13 +554,31 @@ where
         None => (arguments, java_path),
     };
 
-    // Wrap the Java binary path in a runtime helper
-    let java_runtime = JavaRuntime::new(java_path);
     lighty_core::trace_info!("[Launch] Executing game in runtime_dir {:?}...", runtime_dir);
+    let started = match game_host {
+        Some(host) => host
+            .start(crate::launch::PreparedGame {
+                instance_name: builder.name().to_string(),
+                java_major: version.java_version.major_version,
+                arguments,
+                natives_dir: builder.game_dirs().join("natives"),
+                runtime_dir: runtime_dir.clone(),
+                env: env.clone(),
+            })
+            .await
+            .map(Started::Hosted)
+            .map_err(InstallerError::GameHost),
+        // Wrap the Java binary path in a runtime helper
+        None => JavaRuntime::new(java_path)
+            .execute_with_env(arguments, &runtime_dir, env)
+            .await
+            .map(Started::Child)
+            .map_err(InstallerError::from),
+    };
 
-    match java_runtime.execute_with_env(arguments, &runtime_dir, env).await {
-        Ok(child) => {
-            let pid = child.id().ok_or(InstallerError::NoPid)?;
+    match started {
+        Ok(started) => {
+            let pid = started.pid().ok_or(InstallerError::NoPid)?;
 
             lighty_core::trace_info!("[Launch] Game launched successfully, PID: {}", pid);
 
@@ -574,29 +631,66 @@ where
                     builder.minecraft_version(),
                     builder.loader_version()
                 );
-                tokio::spawn(super::window::detect_window_appearance(
-                    pid,
-                    instance_name,
-                    version,
-                    bus_clone,
-                ));
+                match started {
+                    // The host started it in a window that is already there
+                    Started::Hosted(_) => bus_clone.emit(Event::InstanceWindowAppeared(
+                        lighty_event::InstanceWindowAppearedEvent {
+                            pid,
+                            instance_name,
+                            version,
+                            detected: true,
+                            timestamp: std::time::SystemTime::now(),
+                        },
+                    )),
+                    Started::Child(_) => {
+                        tokio::spawn(super::window::detect_window_appearance(
+                            pid,
+                            instance_name,
+                            version,
+                            bus_clone,
+                        ));
+                    }
+                }
             }
 
             // Spawn the console-streaming handler. It takes ownership of the
             // child and handles all stdio until the process exits.
-            tokio::spawn(handle_console_streams(
-                pid,
-                builder.name().to_string(),
-                child,
-                #[cfg(feature = "events")]
-                event_bus.cloned(),
-            ));
+            match started {
+                Started::Child(child) => tokio::spawn(handle_console_streams(
+                    pid,
+                    builder.name().to_string(),
+                    child,
+                    #[cfg(feature = "events")]
+                    event_bus.cloned(),
+                )),
+                Started::Hosted(game) => tokio::spawn(handle_hosted_game(
+                    builder.name().to_string(),
+                    game,
+                    #[cfg(feature = "events")]
+                    event_bus.cloned(),
+                )),
+            };
 
             Ok(())
         }
         Err(e) => {
             lighty_core::trace_error!("[Launch] Failed to launch game: {}", e);
-            Err(e.into())
+            Err(e)
+        }
+    }
+}
+
+/// The running game, as a child process or in the hands of a [`crate::launch::GameHost`].
+enum Started {
+    Child(tokio::process::Child),
+    Hosted(crate::launch::HostedGame),
+}
+
+impl Started {
+    fn pid(&self) -> Option<u32> {
+        match self {
+            Started::Child(child) => child.id(),
+            Started::Hosted(game) => Some(game.pid),
         }
     }
 }

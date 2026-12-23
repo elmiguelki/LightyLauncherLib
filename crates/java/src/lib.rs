@@ -8,6 +8,7 @@ pub mod jre_downloader;
 pub mod runtime;
 pub mod errors;
 
+use lighty_core::system::Architecture;
 use serde::{Deserialize, Serialize};
 
 pub use errors::{
@@ -55,7 +56,7 @@ impl JavaDistribution {
     ///   Java 8 reached EOL).
     /// - GraalVM: Java 17+ only.
     pub fn supports_version(&self, version: u8) -> bool {
-        use lighty_core::system::{Architecture, OperatingSystem, ARCHITECTURE, OS};
+        use lighty_core::system::{OperatingSystem, ARCHITECTURE, OS};
 
         match self {
             JavaDistribution::Temurin => {
@@ -88,8 +89,8 @@ impl JavaDistribution {
         candidates.into_iter().find(|d| d.supports_version(version))
     }
 
-    /// Gets download URL for the distribution
-    pub async fn get_download_url(&self, jre_version: &u8) -> DistributionResult<String> {
-        distribution::get_download_url(self, jre_version).await
+    /// Gets download URL for the distribution, built for `arch`
+    pub async fn get_download_url(&self, jre_version: &u8, arch: Architecture) -> DistributionResult<String> {
+        distribution::get_download_url(self, jre_version, arch).await
     }
 }
